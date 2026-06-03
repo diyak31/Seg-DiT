@@ -20,7 +20,7 @@ from typing import Dict, List, Optional, Tuple
 import numpy as np
 import nibabel as nib
 import torch
-from torch.utils.data import Dataset, DataLoader
+from torch.utils.data import Dataset, DataLoader, WeightedRandomSampler
 
 
 # ─────────────────────────────────────────────────────────────
@@ -358,5 +358,146 @@ def get_cached_dataloaders(
         return DataLoader(ds, batch_size=bs, shuffle=(split_name == "train"),
                           num_workers=num_workers, pin_memory=True,
                           drop_last=(split_name == "train"))
+
+    return _make("train", True, batch_size), _make("val", False, batch_size), _make("test", False, 1)
+
+
+# ─────────────────────────────────────────────────────────────
+# Pixel-DiT refinement dataset
+# ─────────────────────────────────────────────────────────────
+
+class PixelRefinementDataset(Dataset):
+    """
+    Loads precomputed nnU-Net coarse masks and raw preprocessed slices.
+
+    Each cache item contains coarse_prob, coarse_mask, gt_mask, patient,
+    slice_idx, and has_et. The MRI image is loaded from SliceDataset so the
+    cache stays small and aligned with the same patient split.
+    """
+
+    def __init__(self, cache_dir: str, raw_ds: SliceDataset, augment: bool = False):
+        self.cache_dir = Path(cache_dir)
+        self.augment = augment
+
+        manifest_path = self.cache_dir / "manifest.json"
+        if manifest_path.exists():
+            with open(manifest_path) as f:
+                self.files = [self.cache_dir / n for n in json.load(f)]
+        else:
+            self.files = sorted(self.cache_dir.glob("*.pt"))
+
+        if not self.files:
+            raise FileNotFoundError(
+                f"No coarse-mask cache files at {cache_dir}. "
+                "Run scripts/precompute_coarse_masks.py first."
+            )
+
+        self._raw_lookup = {}
+        for i, fpath in enumerate(raw_ds.files):
+            name = fpath.parent.name
+            sidx = int(fpath.stem.split("_s")[-1])
+            self._raw_lookup[(name, sidx)] = i
+        self._raw_ds = raw_ds
+
+        metadata = {}
+        metadata_path = self.cache_dir / "metadata.json"
+        if metadata_path.exists():
+            with open(metadata_path) as f:
+                records = json.load(f)
+            metadata = {record["file"]: record for record in records}
+
+        self.has_et = []
+        for fpath in self.files:
+            record = metadata.get(fpath.name)
+            if record is not None:
+                self.has_et.append(bool(record["has_et"]))
+            else:
+                item = torch.load(fpath, map_location="cpu")
+                self.has_et.append(bool(item["has_et"]))
+
+        print(f"PixelRefinementDataset: {len(self.files)} slices from {cache_dir}")
+
+    def __len__(self):
+        return len(self.files)
+
+    @staticmethod
+    def _check_shape(name: str, tensor: torch.Tensor, expected: tuple[int, ...]) -> None:
+        if tuple(tensor.shape) != expected:
+            raise RuntimeError(f"{name} shape {tuple(tensor.shape)} != expected {expected}")
+
+    def __getitem__(self, idx):
+        data = torch.load(self.files[idx], map_location="cpu")
+        patient = data["patient"]
+        slice_idx = int(data["slice_idx"])
+
+        raw_idx = self._raw_lookup.get((patient, slice_idx))
+        if raw_idx is None:
+            raise KeyError(
+                f"Coarse cache item {(patient, slice_idx)} has no matching slice in raw dataset"
+            )
+
+        raw = self._raw_ds[raw_idx]
+        image = raw["image"].float()
+        mask = data["gt_mask"].float()
+        coarse_prob = data["coarse_prob"].float()
+        coarse_mask = data["coarse_mask"].float()
+
+        self._check_shape("image", image, (4, *mask.shape[-2:]))
+        self._check_shape("gt_mask", mask, (3, *image.shape[-2:]))
+        self._check_shape("coarse_prob", coarse_prob, tuple(mask.shape))
+        self._check_shape("coarse_mask", coarse_mask, tuple(mask.shape))
+
+        if self.augment:
+            if random.random() > 0.5:
+                image = image.flip(-1)
+                mask = mask.flip(-1)
+                coarse_prob = coarse_prob.flip(-1)
+                coarse_mask = coarse_mask.flip(-1)
+            if random.random() > 0.5:
+                image = image.flip(-2)
+                mask = mask.flip(-2)
+                coarse_prob = coarse_prob.flip(-2)
+                coarse_mask = coarse_mask.flip(-2)
+
+        return {
+            "image": image,
+            "coarse_prob": coarse_prob,
+            "coarse_mask": coarse_mask,
+            "mask": mask,
+            "patient": patient,
+            "slice_idx": slice_idx,
+            "has_et": bool(data["has_et"]),
+        }
+
+
+def get_pixel_refinement_dataloaders(
+    cache_dir: str,
+    data_dir: str,
+    slice_dir: str,
+    batch_size: int = 4,
+    num_workers: int = 4,
+    train_frac: float = 0.80,
+    val_frac: float = 0.10,
+    seed: int = 42,
+    cache_split: Optional[str] = "/checkpoints/splits.json",
+    et_weight: float = 3.0,
+) -> Tuple[DataLoader, DataLoader, DataLoader]:
+    splits = get_patient_splits(data_dir, train_frac, val_frac, seed, cache_file=cache_split)
+    cache_path = Path(cache_dir)
+
+    def _make(split_name, augment, bs):
+        raw_ds = SliceDataset(splits[split_name], slice_dir, augment=False)
+        ds = PixelRefinementDataset(str(cache_path / split_name), raw_ds, augment=augment)
+        if split_name == "train":
+            weights = [et_weight if has_et else 1.0 for has_et in ds.has_et]
+            sampler = WeightedRandomSampler(weights, num_samples=len(weights), replacement=True)
+            return DataLoader(
+                ds, batch_size=bs, sampler=sampler, shuffle=False,
+                num_workers=num_workers, pin_memory=True, drop_last=True
+            )
+        return DataLoader(
+            ds, batch_size=bs, shuffle=False,
+            num_workers=num_workers, pin_memory=True
+        )
 
     return _make("train", True, batch_size), _make("val", False, batch_size), _make("test", False, 1)

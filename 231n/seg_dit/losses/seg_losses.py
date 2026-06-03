@@ -100,7 +100,7 @@ class BoundaryLoss(nn.Module):
         # Force float32 — this is a fixed morphological op, not a learned layer
         mask_f  = mask.float()
         mask_bc = mask_f.view(B * C, 1, H, W)
-        kernel  = self.erosion_kernel.float()
+        kernel  = self.erosion_kernel.to(device=mask.device, dtype=torch.float32)
         eroded  = F.conv2d(mask_bc, kernel, padding=pad)
         eroded  = (eroded == self.kernel_size ** 2).float()
         eroded  = eroded.view(B, C, H, W)
@@ -168,3 +168,67 @@ class DDPMLoss(nn.Module):
 
     def forward(self, noise_pred: Tensor, noise_target: Tensor) -> Tensor:
         return F.mse_loss(noise_pred.float(), noise_target.float())
+
+
+# ─────────────────────────────────────────────────────────────
+# Flow Matching Loss (for Pixel-DiT)
+# ─────────────────────────────────────────────────────────────
+
+class FlowMatchingSegLoss(nn.Module):
+    """
+    Pixel-DiT loss:
+      flow MSE + optional BCE/Dice/boundary losses on predicted clean state.
+
+    pred_clean_state is treated as logits for the auxiliary segmentation losses.
+    """
+
+    def __init__(
+        self,
+        flow_mse_weight: float = 1.0,
+        bce_weight: float = 0.25,
+        dice_weight: float = 0.25,
+        boundary_weight: float = 0.10,
+    ):
+        super().__init__()
+        self.flow_w = flow_mse_weight
+        self.bce_w = bce_weight
+        self.dice_w = dice_weight
+        self.boundary_w = boundary_weight
+        self.dice = DiceLoss()
+        self.boundary = BoundaryLoss()
+
+    def forward(
+        self,
+        velocity_pred: Tensor,
+        velocity_target: Tensor,
+        pred_clean_state: Tensor,
+        target_mask: Tensor,
+    ) -> tuple[Tensor, dict]:
+        flow_loss = F.mse_loss(velocity_pred.float(), velocity_target.float())
+
+        bce_loss = pred_clean_state.new_tensor(0.0)
+        dice_loss = pred_clean_state.new_tensor(0.0)
+        boundary_loss = pred_clean_state.new_tensor(0.0)
+
+        if self.bce_w > 0:
+            bce_loss = F.binary_cross_entropy_with_logits(
+                pred_clean_state.float(), target_mask.float()
+            )
+        if self.dice_w > 0:
+            dice_loss = self.dice(pred_clean_state, target_mask)
+        if self.boundary_w > 0:
+            boundary_loss = self.boundary(pred_clean_state, target_mask)
+
+        total = (
+            self.flow_w * flow_loss
+            + self.bce_w * bce_loss
+            + self.dice_w * dice_loss
+            + self.boundary_w * boundary_loss
+        )
+        return total, {
+            "loss_total": total.item(),
+            "loss_flow": flow_loss.item(),
+            "loss_bce": bce_loss.item(),
+            "loss_dice": dice_loss.item(),
+            "loss_boundary": boundary_loss.item(),
+        }
