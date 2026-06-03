@@ -87,6 +87,7 @@ def parse_args():
     p.add_argument("--num_workers", type=int, default=8)
     p.add_argument("--overwrite",   action="store_true")
     p.add_argument("--splits",      type=str, default="train,val,test")
+    p.add_argument("--cache_split", type=str, default="/checkpoints/splits.json")
     return p.parse_args()
 
 
@@ -95,7 +96,7 @@ def main():
 
     patient_splits = get_patient_splits(
         args.data_dir,
-        cache_file="/checkpoints/splits.json"
+        cache_file=args.cache_split,
     )
 
     splits_to_run = [s.strip() for s in args.splits.split(",")]

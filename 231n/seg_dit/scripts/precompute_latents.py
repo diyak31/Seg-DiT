@@ -51,6 +51,7 @@ def parse_args():
     p.add_argument("--data_dir",   type=str, default="/data")
     p.add_argument("--nnunet_ckpt", type=str, default="checkpoints/nnunet_best.pth")
     p.add_argument("--cache_dir",   type=str, default="checkpoints/latent_cache")
+    p.add_argument("--cache_split", type=str, default="/checkpoints/splits.json")
     p.add_argument("--batch_size",  type=int, default=16)
     p.add_argument("--num_workers", type=int, default=4)
     p.add_argument("--device",      type=str, default="cuda" if torch.cuda.is_available() else "cpu")
@@ -254,7 +255,7 @@ def main():
         train_frac=data_cfg.train_frac,
         val_frac=data_cfg.val_frac,
         seed=data_cfg.split_seed,
-        cache_file=f"checkpoints/splits.json",
+        cache_file=args.cache_split,
     )
 
     total_t0 = time.time()

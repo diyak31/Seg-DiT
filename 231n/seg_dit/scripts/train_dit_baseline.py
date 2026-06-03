@@ -82,6 +82,7 @@ def parse_args():
     p.add_argument("--nnunet_ckpt",   type=str, default="checkpoints/nnunet_best.pth")
     p.add_argument("--latent_cache",  type=str, default="checkpoints/latent_cache",
                    help="Path to precomputed latent cache. If missing, falls back to live encoding.")
+    p.add_argument("--cache_split",   type=str, default=None)
     p.add_argument("--epochs",        type=int, default=dit_cfg.epochs)
     p.add_argument("--batch_size",    type=int, default=dit_cfg.batch_size)
     p.add_argument("--lr",            type=float, default=dit_cfg.lr)
@@ -323,7 +324,7 @@ def main():
             val_frac=data_cfg.val_frac,
             seed=data_cfg.split_seed,
             roi_size=data_cfg.roi_size,
-            cache_split=f"{args.ckpt_dir}/splits.json",
+            cache_split=args.cache_split or f"{args.ckpt_dir}/splits.json",
         )
     else:
         train_dl, val_dl, _ = get_dataloaders(
@@ -335,7 +336,7 @@ def main():
             train_frac=data_cfg.train_frac,
             val_frac=data_cfg.val_frac,
             seed=data_cfg.split_seed,
-            cache_split=f"{args.ckpt_dir}/splits.json",
+            cache_split=args.cache_split or f"{args.ckpt_dir}/splits.json",
         )
 
     # ── Models ────────────────────────────────────────────────
