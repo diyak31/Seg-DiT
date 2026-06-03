@@ -119,10 +119,10 @@ class NNUNetLite(nn.Module):
         self.bottleneck = ResidualBlock(f[4], f[4], dropout)
 
         # Decoder
-        self.dec4 = UpBlock(f[4], f[4], f[3], dropout)
-        self.dec3 = UpBlock(f[3], f[3], f[2], dropout)
-        self.dec2 = UpBlock(f[2], f[2], f[1], dropout)
-        self.dec1 = UpBlock(f[1], f[1], f[0], dropout)
+        self.dec4 = UpBlock(f[4], f[3], f[3], dropout)
+        self.dec3 = UpBlock(f[3], f[2], f[2], dropout)
+        self.dec2 = UpBlock(f[2], f[1], f[1], dropout)
+        self.dec1 = UpBlock(f[1], f[0], f[0], dropout)
 
         # Output heads
         self.head_full  = nn.Conv2d(f[0], out_channels, 1)  # full resolution
@@ -151,10 +151,10 @@ class NNUNetLite(nn.Module):
         b  = self.bottleneck(s4)  # (B, f4, H/16, W/16)
 
         # Decoder
-        d4 = self.dec4(b,  s4)   # (B, f3, H/8,  W/8 )
-        d3 = self.dec3(d4, s3)   # (B, f2, H/4,  W/4 )
-        d2 = self.dec2(d3, s2)   # (B, f1, H/2,  W/2 )
-        d1 = self.dec1(d2, s1)   # (B, f0, H,    W   )
+        d4 = self.dec4(b,  s3)   # (B, f3, H/8,  W/8 )
+        d3 = self.dec3(d4, s2)   # (B, f2, H/4,  W/4 )
+        d2 = self.dec2(d3, s1)   # (B, f1, H/2,  W/2 )
+        d1 = self.dec1(d2, s0)   # (B, f0, H,    W   )
 
         # Output
         out_full = self.head_full(d1)

@@ -41,6 +41,14 @@ from utils.metrics import compute_all_metrics, metrics_summary
 from utils.viz import setup_wandb, log_seg_images
 
 
+def assert_mask_shape(pred: torch.Tensor, target: torch.Tensor, where: str) -> None:
+    if pred.shape[-2:] != target.shape[-2:]:
+        raise RuntimeError(
+            f"{where}: prediction spatial shape {tuple(pred.shape[-2:])} "
+            f"does not match target {tuple(target.shape[-2:])}"
+        )
+
+
 def parse_args():
     p = argparse.ArgumentParser(description="Train nnU-Net-lite")
     p.add_argument("--data_dir",      type=str,   default="/data")
@@ -53,6 +61,7 @@ def parse_args():
     p.add_argument("--no_wandb",      action="store_true")
     p.add_argument("--device",        type=str,   default="cuda" if torch.cuda.is_available() else "cpu")
     p.add_argument("--num_workers",   type=int,   default=data_cfg.num_workers)
+    p.add_argument("--cache_split",   type=str,   default=None)
     return p.parse_args()
 
 
@@ -69,6 +78,7 @@ def train_one_epoch(model, loader, optimizer, loss_fn, device, epoch, scaler):
 
         with torch.amp.autocast(device_type="cuda"):
             preds = model(image)
+            assert_mask_shape(preds[0] if isinstance(preds, list) else preds, mask, "train")
             total_loss, loss_dict = deep_supervision_loss(preds, mask, loss_fn)
 
         scaler.scale(total_loss).backward()
@@ -96,6 +106,7 @@ def validate(model, loader, device, max_batches=50):
         image = batch["image"].to(device, non_blocking=True)
         mask  = batch["mask"].to(device, non_blocking=True)
         pred  = model.predict(image)
+        assert_mask_shape(pred, mask, "validate")
         metrics = compute_all_metrics(pred.cpu().numpy(), mask.cpu().numpy())
         all_metrics.append(metrics)
 
@@ -125,7 +136,7 @@ def main():
         train_frac=data_cfg.train_frac,
         val_frac=data_cfg.val_frac,
         seed=data_cfg.split_seed,
-        cache_split=f"{args.ckpt_dir}/splits.json",
+        cache_split=args.cache_split or f"{args.ckpt_dir}/splits.json",
     )
 
     # Model
