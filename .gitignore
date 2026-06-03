@@ -1,0 +1,4 @@
+__pycache__/
+*.pyc
+.tmp_brats_zip_parts/
+.tmp_pixel_dit_smoke/
