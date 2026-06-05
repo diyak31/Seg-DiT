@@ -1,8 +1,9 @@
 """
 models/pixel_dit.py - Pixel-space DiT refiner for 2D BraTS masks.
 
-The model predicts flow-matching velocity directly in WT/TC/ET mask space,
-conditioned on MRI channels and a frozen nnU-Net coarse probability mask.
+Predicts refined masks in pixel space, conditioned on MRI and a frozen
+nnU-Net coarse mask. Default refine_mode=et_only: 1-channel ET head; WT/TC
+are hard-copied from coarse at inference. --pred_target x: JiT x-pred.
 """
 
 import torch
@@ -19,8 +20,9 @@ class PixelDiT(nn.Module):
     Args:
         input_size: Spatial image/mask size. MVP assumes square 192x192 slices.
         patch_size: Patch size for tokenization.
-        mask_channels: Number of refined mask channels, WT/TC/ET = 3.
-        mri_channels: Number of MRI channels, T1/T1ce/T2/FLAIR = 4.
+        mask_channels: Output/refinement channels (1 for ET-only, 3 for all).
+        coarse_channels: Full nnU-Net coarse channels fed as context (default 3).
+        mri_channels: MRI channels (4 modalities + optional 2.5D T1ce neighbors = 6).
     """
 
     def __init__(
@@ -28,6 +30,7 @@ class PixelDiT(nn.Module):
         input_size: int = 192,
         patch_size: int = 4,
         mask_channels: int = 3,
+        coarse_channels: int | None = None,
         mri_channels: int = 4,
         hidden_size: int = 256,
         depth: int = 6,
@@ -41,11 +44,12 @@ class PixelDiT(nn.Module):
         self.input_size = input_size
         self.patch_size = patch_size
         self.mask_channels = mask_channels
+        self.coarse_channels = coarse_channels if coarse_channels is not None else mask_channels
         self.mri_channels = mri_channels
         self.out_channels = mask_channels
         self.num_patches = (input_size // patch_size) ** 2
 
-        in_channels = mask_channels + mask_channels + mri_channels
+        in_channels = mask_channels + self.coarse_channels + mri_channels
         self.patch_embed = nn.Conv2d(
             in_channels, hidden_size,
             kernel_size=patch_size, stride=patch_size, bias=True
@@ -80,9 +84,15 @@ class PixelDiT(nn.Module):
     def _check_inputs(self, x_t: Tensor, image: Tensor, coarse_prob: Tensor, t: Tensor) -> None:
         if x_t.shape[1] != self.mask_channels:
             raise RuntimeError(f"x_t has {x_t.shape[1]} channels, expected {self.mask_channels}")
-        if coarse_prob.shape != x_t.shape:
+        if coarse_prob.shape[1] != self.coarse_channels:
             raise RuntimeError(
-                f"coarse_prob shape {tuple(coarse_prob.shape)} != x_t {tuple(x_t.shape)}"
+                f"coarse_prob has {coarse_prob.shape[1]} channels, "
+                f"expected {self.coarse_channels}"
+            )
+        if coarse_prob.shape[0] != x_t.shape[0] or coarse_prob.shape[-2:] != x_t.shape[-2:]:
+            raise RuntimeError(
+                f"coarse_prob shape {tuple(coarse_prob.shape)} incompatible with "
+                f"x_t {tuple(x_t.shape)}"
             )
         if image.shape[1] != self.mri_channels or image.shape[-2:] != x_t.shape[-2:]:
             raise RuntimeError(
@@ -97,11 +107,14 @@ class PixelDiT(nn.Module):
 
     def forward(self, x_t: Tensor, image: Tensor, coarse_prob: Tensor, t: Tensor) -> Tensor:
         """
-        Predict flow velocity.
+        Predict refinement output at bridge state x_t and time t.
 
-        x_t: noisy mask state, (B, 3, H, W)
-        image: MRI conditioning, (B, 4, H, W)
-        coarse_prob: nnU-Net probabilities, (B, 3, H, W)
+        pred_target=x: clean mask state x_theta (B, C, H, W), C=mask_channels
+        pred_target=v: flow velocity (B, C, H, W)
+
+        x_t: bridge state (B, mask_channels, H, W) — ET-only uses C=1
+        image: MRI conditioning, (B, mri_channels, H, W)
+        coarse_prob: nnU-Net probabilities, (B, coarse_channels, H, W)
         t: continuous time in [0, 1], (B,)
         """
         self._check_inputs(x_t, image, coarse_prob, t)

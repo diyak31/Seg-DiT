@@ -21,6 +21,8 @@ from torch.utils.data import DataLoader
 from config import data_cfg, nnunet_cfg
 from data.dataset import SliceDataset, get_patient_splits
 from models.nnunet_lite import NNUNetLite
+from utils.coarse_cache import write_nnunet_source
+from utils.slice_metrics import slice_et_dice
 
 
 def parse_args():
@@ -131,6 +133,7 @@ def precompute_split(
                 continue
 
             gt_mask = mask[i].cpu()
+            et_dice = slice_et_dice(coarse_prob[i], gt_mask)
             torch.save({
                 "coarse_prob": coarse_prob[i].cpu().half(),
                 "coarse_mask": coarse_mask[i].cpu(),
@@ -138,12 +141,14 @@ def precompute_split(
                 "patient": patients[i],
                 "slice_idx": int(slice_idxs[i]),
                 "has_et": bool(gt_mask[2].sum().item() > 0),
+                "coarse_et_dice": et_dice,
             }, path)
             metadata[path.name] = {
                 "file": path.name,
                 "patient": patients[i],
                 "slice_idx": int(slice_idxs[i]),
                 "has_et": bool(gt_mask[2].sum().item() > 0),
+                "coarse_et_dice": et_dice,
             }
             n_saved += 1
 
@@ -185,6 +190,7 @@ def main():
     )
 
     nnunet = load_nnunet(args.nnunet_ckpt, device)
+    write_nnunet_source(args.cache_dir, args.nnunet_ckpt)
     for split in splits_to_run:
         if split not in patient_splits:
             raise ValueError(f"Unknown split {split}. Valid splits: {sorted(patient_splits)}")

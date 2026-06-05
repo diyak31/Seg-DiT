@@ -407,13 +407,22 @@ class PixelRefinementDataset(Dataset):
             metadata = {record["file"]: record for record in records}
 
         self.has_et = []
+        self.coarse_et_dice = []
         for fpath in self.files:
             record = metadata.get(fpath.name)
             if record is not None:
                 self.has_et.append(bool(record["has_et"]))
+                self.coarse_et_dice.append(float(record.get("coarse_et_dice", 1.0)))
             else:
                 item = torch.load(fpath, map_location="cpu")
                 self.has_et.append(bool(item["has_et"]))
+                if "coarse_et_dice" in item:
+                    self.coarse_et_dice.append(float(item["coarse_et_dice"]))
+                else:
+                    from utils.slice_metrics import slice_et_dice
+                    self.coarse_et_dice.append(
+                        slice_et_dice(item["coarse_prob"], item["gt_mask"])
+                    )
 
         print(f"PixelRefinementDataset: {len(self.files)} slices from {cache_dir}")
 
@@ -424,6 +433,12 @@ class PixelRefinementDataset(Dataset):
     def _check_shape(name: str, tensor: torch.Tensor, expected: tuple[int, ...]) -> None:
         if tuple(tensor.shape) != expected:
             raise RuntimeError(f"{name} shape {tuple(tensor.shape)} != expected {expected}")
+
+    def _neighbor_t1ce(self, patient: str, slice_idx: int, delta: int) -> torch.Tensor | None:
+        raw_idx = self._raw_lookup.get((patient, slice_idx + delta))
+        if raw_idx is None:
+            return None
+        return self._raw_ds[raw_idx]["image"][1].float()
 
     def __getitem__(self, idx):
         data = torch.load(self.files[idx], map_location="cpu")
@@ -438,11 +453,19 @@ class PixelRefinementDataset(Dataset):
 
         raw = self._raw_ds[raw_idx]
         image = raw["image"].float()
+        H, W = image.shape[-2:]
+        t1ce_prev = self._neighbor_t1ce(patient, slice_idx, -1)
+        t1ce_next = self._neighbor_t1ce(patient, slice_idx, 1)
+        if t1ce_prev is None:
+            t1ce_prev = torch.zeros(H, W)
+        if t1ce_next is None:
+            t1ce_next = torch.zeros(H, W)
+        image = torch.cat([image, t1ce_prev.unsqueeze(0), t1ce_next.unsqueeze(0)], dim=0)
         mask = data["gt_mask"].float()
         coarse_prob = data["coarse_prob"].float()
         coarse_mask = data["coarse_mask"].float()
 
-        self._check_shape("image", image, (4, *mask.shape[-2:]))
+        self._check_shape("image", image, (6, *mask.shape[-2:]))
         self._check_shape("gt_mask", mask, (3, *image.shape[-2:]))
         self._check_shape("coarse_prob", coarse_prob, tuple(mask.shape))
         self._check_shape("coarse_mask", coarse_mask, tuple(mask.shape))
@@ -467,6 +490,9 @@ class PixelRefinementDataset(Dataset):
             "patient": patient,
             "slice_idx": slice_idx,
             "has_et": bool(data["has_et"]),
+            "coarse_et_dice": float(
+                data.get("coarse_et_dice", self.coarse_et_dice[idx])
+            ),
         }
 
 
@@ -481,6 +507,8 @@ def get_pixel_refinement_dataloaders(
     seed: int = 42,
     cache_split: Optional[str] = "/checkpoints/splits.json",
     et_weight: float = 3.0,
+    hard_slice_power: float = 2.0,
+    hard_slice_min_weight: float = 0.05,
 ) -> Tuple[DataLoader, DataLoader, DataLoader]:
     splits = get_patient_splits(data_dir, train_frac, val_frac, seed, cache_file=cache_split)
     cache_path = Path(cache_dir)
@@ -489,7 +517,16 @@ def get_pixel_refinement_dataloaders(
         raw_ds = SliceDataset(splits[split_name], slice_dir, augment=False)
         ds = PixelRefinementDataset(str(cache_path / split_name), raw_ds, augment=augment)
         if split_name == "train":
-            weights = [et_weight if has_et else 1.0 for has_et in ds.has_et]
+            from utils.slice_metrics import hard_slice_weight
+            weights = [
+                hard_slice_weight(
+                    cd, has_et,
+                    et_weight=et_weight,
+                    power=hard_slice_power,
+                    min_weight=hard_slice_min_weight,
+                )
+                for cd, has_et in zip(ds.coarse_et_dice, ds.has_et)
+            ]
             sampler = WeightedRandomSampler(weights, num_samples=len(weights), replacement=True)
             return DataLoader(
                 ds, batch_size=bs, sampler=sampler, shuffle=False,

@@ -30,12 +30,18 @@ def cache_files(split_dir: Path) -> list[Path]:
 
 
 def read_record(fpath: Path) -> dict:
+    from utils.slice_metrics import slice_et_dice
+
     item = torch.load(fpath, map_location="cpu")
+    coarse_et_dice = item.get("coarse_et_dice")
+    if coarse_et_dice is None:
+        coarse_et_dice = slice_et_dice(item["coarse_prob"], item["gt_mask"])
     return {
         "file": fpath.name,
         "patient": item["patient"],
         "slice_idx": int(item["slice_idx"]),
         "has_et": bool(item["has_et"]),
+        "coarse_et_dice": float(coarse_et_dice),
     }
 
 
